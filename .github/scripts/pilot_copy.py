@@ -13,8 +13,10 @@ Before anything is copied:
 - the reproduction ID and run key agree in the issue, the comment, the tag and pilot.json;
 - the run is under MAX_RUN bytes, checked before downloading;
 - every file is listed in pilot.json and matches its SHA-256 there and GitHub's digest; the ZIP is readable and holds
-  datapackage.json and licenses.json.
-A refused run gets one reply with the reason; nothing is copied.
+  datapackage.json, comparison.json and licenses.json, and licenses.json follows the licence policy for every file;
+- a ZIP of an original-code package (track in its datapackage.json) also holds verdict.json, whose status follows from its
+  claims; only a blocked one may lack comparison.json.
+A refused run gets one reply with the reason; nothing is copied. Only this Action's own replies mark a run as answered.
 
 Source: backend/src/reprocrowd/pilot_copy.py in forrtproject/reprocrowd-app, where it is tested. The pilots repository
 runs a copy as .github/scripts/pilot_copy.py. Needs Python 3.10+ and httpx; imports nothing else from ReproCrowd.
@@ -27,7 +29,7 @@ import json
 import os
 import re
 import zipfile
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 import httpx
 
@@ -39,7 +41,8 @@ FILES_RE = re.compile(r"<!-- reprocrowd-pilot-files:([A-Za-z0-9-]+/[A-Za-z0-9_.-
 SUMMARY_RE = re.compile(r"<!-- reprocrowd-summary: (\{.*?\}) -->")
 ISSUE_OF_RE = re.compile(r"<!-- reprocrowd-pilot-issue:(\d+) -->")  # in each copied release: the issue that owns the reproduction
 RUNS_START, RUNS_END = "<!-- reprocrowd-runs -->", "<!-- /reprocrowd-runs -->"
-DOI_RE = re.compile(r"^10\.\d{4,9}/[^\s<>\[\]()`|]+$")
+DOI_CHAR = r"[^\s<>\[\]()`|]"  # what pilot.json and the links accept in a DOI
+DOI_RE = re.compile(rf"^10\.\d{{4,9}}/{DOI_CHAR}+$")
 POLICY_RE = re.compile(r"^reprocrowd-compare/\d+$")
 CODE_LICENCES = {"MIT", "CC-BY-4.0"}
 MAX_JSON = 20 * 1024**2  # comparison.json and licenses.json are read from the ZIP only up to this size
@@ -47,10 +50,41 @@ DISCLAIMER = ("**Pilot record — unreviewed.** Made with ReproCrowd by recreati
               "published data. Agreement under the recorded comparison settings shows that this code produced the "
               "reported numbers from these inputs. It is not peer review, a certificate of the study's validity, or an endorsement. The authors' "
               "code was left out of the agent's context; that is not verified blinding.")
+ORIGINAL_CODE_DISCLAIMER = (
+    "**Pilot record — unreviewed.** Made with ReproCrowd by running the article's authors' own code on their published data. "
+    "The verdict says which reported results that code reproduced in one computing environment; it discloses the approved changes to "
+    "the code, the provenance of every result and what blocked the others. It is not peer review, a scientific certificate of the "
+    "study's validity, or an endorsement.")
+VERDICT_POLICY = "reprocrowd-verdict/1"
+CLAIM_STATUSES = ("verified", "verified_within_rounding", "different_specification", "unverifiable_blocked", "failed_verification")
+PACKAGE_STATUSES = ("reproduced_original", "reproduced_with_compat_patches", "partial_reproduction", "blocked", "failed_reproduction",
+                    "inconclusive", "stale_or_invalid")
 MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
+ACTION_LOGIN = "github-actions[bot]"  # the Action comments as this account; replies by anyone else are ignored
+THIRD_PARTY_KINDS = {"fulltext", "extraction", "figure", "input"}  # reprocrowd-licensing/1: not relicensed; every other kind is ours
+GENERATED = {"datapackage.json": "manifest", "licenses.json": "export", "report.html": "report", "comparison.json": "report",
+             "evidence/execution.json": "report"}  # files the app writes itself: their kind (so their licence) is fixed
+GENERATED_ORIGINAL_CODE = {**GENERATED, "verdict.json": "report", "original_code.json": "curation", "attestations.json": "curation",
+                           "REPRODUCTION-NOTES.txt": "export"}
 LABELS = {"reprocrowd-pilot": ("1d76db", "A ReproCrowd pilot record (one issue per reproduction)"),
           "unreviewed": ("fbca04", "Not reviewed: a numeric match is not a scientific certificate"),
           "synthetic": ("cccccc", "Synthetic test fixture of the publication workflow, not research")}
+
+
+def doi_tag(doi: str) -> str:
+    """How a pilot issue's title names its paper."""
+    return f"(doi:{doi})"
+
+
+def doi_url(doi: str) -> str:
+    """How pilot issues and releases link their paper."""
+    return f"https://doi.org/{doi}"
+
+
+def names_paper(title: str, body: str, doi: str) -> bool:
+    """Whether a pilot issue is about the paper with this (lower-case) DOI: its title carries doi_tag, or, as titles are
+    cut at 240 characters, its description links doi_url (not followed by more DOI characters)."""
+    return doi_tag(doi) in title.lower() or re.search(re.escape(doi_url(doi)) + rf"(?!{DOI_CHAR})", body, re.I) is not None
 
 
 def issue_mark(rid: str) -> str:
@@ -77,7 +111,28 @@ def _reply_mark(tag: str, outcome: str) -> str:
     return f"<!-- reprocrowd-pilot-{outcome}:{tag} -->"
 
 
+def disclaimer(track: str | None) -> str:
+    return ORIGINAL_CODE_DISCLAIMER if track == "original_code" else DISCLAIMER
+
+
 def summary_line(s: dict[str, Any]) -> str:
+    """Original code: the verdict, with the exploratory comparison's counts kept apart."""
+    v = s.get("verdict")
+    if not v:
+        return _comparison_line(s)
+    counts = v["counts"]
+    line = (f"verdict **{v['package_status']}**: of {v['total']} targets {counts['verified'] + counts['verified_within_rounding']} verified "
+            f"({counts['verified_within_rounding']} within rounding), {counts['failed_verification']} failed, "
+            f"{counts['different_specification']} of a different specification, {counts['unverifiable_blocked']} unverifiable or blocked "
+            f"(`{v['policy']}`)")
+    return f"{line}. Exploratory comparison, not part of the verdict: {_comparison_line(s) if s.get('policy') else 'none, there are no results'}"
+
+
+def _summary_text(s: dict[str, Any]) -> str:
+    return f"{summary_line(s)}." + (f" Policy `{s['policy']}`." if s.get("policy") or not s.get("verdict") else "")
+
+
+def _comparison_line(s: dict[str, Any]) -> str:
     if not s.get("numeric"):
         return "no results to compare automatically (figures need visual comparison)"
     rounding = s.get("rounding", "reported")
@@ -90,18 +145,26 @@ class Refused(Exception):
     """The run is not copied; the message is the reply."""
 
 
+class GitHubError(RuntimeError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
 class Api:
-    def __init__(self, token: str, api: str = "https://api.github.com"):
-        self.api = api.rstrip("/")
-        self.headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
-                        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "reprocrowd-pilot-copy"}
+    def __init__(self, token: str | None, api: str = "https://api.github.com", agent: str = "reprocrowd-pilot-copy", timeout: float = 120):
+        """Without a token, for public reads only. ``timeout`` (seconds) applies to each request unless it passes its own."""
+        self.api, self.timeout = api.rstrip("/"), timeout
+        self.headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": agent}
+        if token:
+            self.headers["Authorization"] = f"Bearer {token}"
 
     def request(self, method: str, url: str, ok: tuple[int, ...] = (200, 201, 204), **kw) -> httpx.Response:
         url = url if url.startswith("http") else self.api + url
-        r = httpx.request(method, url, headers={**self.headers, **kw.pop("headers", {})}, timeout=kw.pop("timeout", 120),
+        r = httpx.request(method, url, headers={**self.headers, **kw.pop("headers", {})}, timeout=kw.pop("timeout", self.timeout),
                           follow_redirects=True, **kw)
         if r.status_code not in ok:
-            raise RuntimeError(f"GitHub returned HTTP {r.status_code} for {method} {url.split('?')[0]}: {r.text[:300]}")
+            raise GitHubError(r.status_code, f"GitHub returned HTTP {r.status_code} for {method} {url.split('?')[0]}: {r.text[:300]}")
         return r
 
     def json(self, method: str, url: str, **kw) -> Any:
@@ -123,7 +186,9 @@ def handle(api: Api, repo: str, issue: dict[str, Any], comment: dict[str, Any]) 
         return None
     rid, key = m.groups()
     tag = f"{rid}-{key}"
-    replies = [c.get("body") or "" for c in api.paged(f"/repos/{repo}/issues/{issue['number']}/comments")]
+    # only the Action's own replies count: anyone can paste a reply's marker into a comment
+    replies = [c.get("body") or "" for c in api.paged(f"/repos/{repo}/issues/{issue['number']}/comments")
+               if (c.get("user") or {}).get("login") == ACTION_LOGIN]
     if any(_reply_mark(tag, "copied") in b for b in replies):
         return None
     try:
@@ -147,8 +212,8 @@ def _copy(api: Api, repo: str, issue: dict[str, Any], comment: dict[str, Any], r
     if author.lower() != issue["user"]["login"].lower() and not maintainer:
         raise Refused(f"only the issue's author or a maintainer can add runs to it; submit your own reproduction as a new issue")
     ours = [r for r in api.paged(f"/repos/{repo}/releases") if (r.get("tag_name") or "").startswith(rid + "-")]
-    # the issue of the reproduction's first copied run owns it (issue bodies can be edited by their authors; releases can't)
-    owner = next((int(m.group(1)) for r in ours if not r.get("draft") and (m := ISSUE_OF_RE.search(r.get("body") or ""))), None)
+    # issue bodies can be edited by their authors; releases can't
+    owner = owner_issue(ours, rid)
     if owner is not None and owner != issue["number"]:
         raise Refused(f"reproduction `{rid}` belongs to #{owner}")
     fm = FILES_RE.search(comment["body"])
@@ -158,7 +223,7 @@ def _copy(api: Api, repo: str, issue: dict[str, Any], comment: dict[str, Any], r
         raise Refused("the files must be in a release of the commenter's own repository")
     central = next((r for r in ours if r["tag_name"] == tag), None)
     if central and not central.get("draft"):  # copied before, but a later step or the reply failed: finish them
-        pilot = json.loads(_download(api, repo, _named(central, "pilot.json")))
+        pilot = _pilot(_download(api, repo, _named(central, "pilot.json")))
         _check_assets(central, pilot)
         _label(api, repo, issue["number"], pilot)
         _update_runs(api, repo, issue["number"], rid)
@@ -176,7 +241,7 @@ def _copy(api: Api, repo: str, issue: dict[str, Any], comment: dict[str, Any], r
     total = sum(a.get("size") or 0 for a in assets)
     if total > MAX_RUN:
         raise Refused(f"the run's files total {total:,} bytes; the limit is {MAX_RUN:,}")
-    pilot = json.loads(_download(api, src_repo, _named(source, "pilot.json")))
+    pilot = _pilot(_download(api, src_repo, _named(source, "pilot.json")))
     if (pilot.get("reproduction_id"), pilot.get("run_key"), pilot.get("tag")) != (rid, key, tag):
         raise Refused("`pilot.json` names a different reproduction or run")
     _validate(pilot)
@@ -221,6 +286,18 @@ def _download(api: Api, repo: str, asset: dict[str, Any]) -> bytes:
     return api.request("GET", f"/repos/{repo}/releases/assets/{asset['id']}", headers={"Accept": "application/octet-stream"}).content
 
 
+def _pilot(raw: bytes) -> dict[str, Any]:
+    """pilot.json, refused unless it is an object whose assets map file names to digests."""
+    try:
+        pilot = json.loads(raw)
+    except ValueError:
+        raise Refused("`pilot.json` isn't valid JSON")
+    assets = pilot.get("assets") if isinstance(pilot, dict) else None
+    if not isinstance(assets, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in assets.items()):
+        raise Refused("`pilot.json` must be a JSON object whose `assets` map file names to SHA-256 digests")
+    return pilot
+
+
 def _check_assets(release: dict[str, Any], pilot: dict[str, Any], data: dict[str, bytes] | None = None) -> None:
     want = pilot.get("assets") or {}
     have = {a["name"]: a for a in release.get("assets") or []}
@@ -242,7 +319,7 @@ def _check_assets(release: dict[str, Any], pilot: dict[str, Any], data: dict[str
             names = set(zipfile.ZipFile(io.BytesIO(data[zips[0]])).namelist())
         except zipfile.BadZipFile:
             raise Refused("the ZIP can't be read")
-        if not {"datapackage.json", "licenses.json", "comparison.json"} <= names:
+        if not {"datapackage.json", "licenses.json"} <= names or not names & {"comparison.json", "verdict.json"}:
             raise Refused("the ZIP lacks `datapackage.json`, `licenses.json` or `comparison.json`")
 
 
@@ -258,9 +335,19 @@ def _from_zip(zipped: bytes) -> tuple[dict[str, Any], str]:
     try:
         with zipfile.ZipFile(io.BytesIO(zipped)) as z:
             members = set(z.namelist())
-            if any(z.getinfo(n).file_size > MAX_JSON for n in ("comparison.json", "licenses.json")):
+            read = ["comparison.json", "licenses.json"]
+            original = "datapackage.json" in members and _track(z) == "original_code"
+            verdict = None
+            if original:
+                if "verdict.json" not in members or z.getinfo("verdict.json").file_size > MAX_JSON:
+                    raise Refused("the ZIP of an original-code package lacks a readable `verdict.json`")
+                verdict = _verdict(json.loads(z.read("verdict.json")))
+                if "comparison.json" not in members and verdict["package_status"] == "blocked":
+                    read.remove("comparison.json")
+            if any(z.getinfo(n).file_size > MAX_JSON for n in read):
                 raise Refused(f"`comparison.json` or `licenses.json` in the ZIP is over {MAX_JSON // 1024**2} MiB")
-            cmp, lic = json.loads(z.read("comparison.json")), json.loads(z.read("licenses.json"))
+            cmp = json.loads(z.read("comparison.json")) if "comparison.json" in read else {"summary": {}, "rows": []}
+            lic = json.loads(z.read("licenses.json"))
     except (KeyError, ValueError, zipfile.BadZipFile):
         raise Refused("the ZIP lacks a readable `comparison.json` or `licenses.json`")
     if not isinstance(cmp, dict) or not isinstance(lic, dict):
@@ -274,14 +361,46 @@ def _from_zip(zipped: bytes) -> tuple[dict[str, Any], str]:
     if not ok:
         raise Refused("the archived `comparison.json` or `licenses.json` has values this repository doesn't accept")
     code = sorted({str(f.get("license")) for f in files if f.get("kind") in ("script", "code")})
-    wrong = [str(f.get("path")) for f in files if f.get("license") != _policy_licence(f, code)]
+    generated = GENERATED_ORIGINAL_CODE if original else GENERATED
+    wrong = [str(f.get("path")) for f in files if f.get("license") != _policy_licence(f, code, generated)]
     unlisted = members - {str(f.get("path")) for f in files} - {"excluded-files.json"}
     if not set(code) <= CODE_LICENCES or wrong or unlisted:
         raise Refused("`licenses.json` doesn't follow policy `reprocrowd-licensing/1` or doesn't list every file "
                       f"({', '.join(f'`{p}`' for p in sorted(wrong + list(unlisted))[:5]) or 'code licence'})")
     summary = {"match": s.get("match", 0), "within": s.get("within", 0), "numeric": sum(r.get("type") != "figure" for r in rows),
                "threshold": st.get("threshold", 0), "rounding": rounding, "policy": cmp.get("policy")}
+    if verdict is not None:
+        summary |= {"track": "original_code", "verdict": verdict}
     return summary, code[0] if len(code) == 1 else ("none in this package" if not code else "per file, see `licenses.json`")
+
+
+def _track(z: zipfile.ZipFile) -> Any:
+    if z.getinfo("datapackage.json").file_size > MAX_JSON:
+        raise Refused(f"`datapackage.json` in the ZIP is over {MAX_JSON // 1024**2} MiB")
+    manifest = json.loads(z.read("datapackage.json"))
+    meta = manifest.get("reprocrowd") if isinstance(manifest, dict) else None
+    return meta.get("track") if isinstance(meta, dict) else None
+
+
+def _verdict(v: Any) -> dict[str, Any]:
+    """The status and counts of verdict.json, refused unless they follow from its claims. Nothing else of it reaches the notes."""
+    claims, counts = (v.get("claims"), v.get("counts")) if isinstance(v, dict) else (None, None)
+    ok = (isinstance(claims, list) and all(isinstance(c, dict) and c.get("status") in CLAIM_STATUSES for c in claims)
+          and isinstance(counts, dict) and set(counts) == set(CLAIM_STATUSES) and all(type(n) is int for n in counts.values())
+          and v.get("policy") == VERDICT_POLICY and v.get("track") == "original_code" and v.get("package_status") in PACKAGE_STATUSES
+          and v.get("total_targets") == len(claims) and all(counts[s] == sum(c["status"] == s for c in claims) for s in CLAIM_STATUSES))
+    if ok:
+        status, verified = v["package_status"], [c for c in claims if c["status"] in ("verified", "verified_within_rounding")]
+        patched = any(c.get("provenance") == "original_compat_patch" for c in verified)
+        positive = (verified and v.get("confined") is True and v.get("claim_determinism_status") == "identical" and not counts["failed_verification"]
+                    and all(c.get("provenance") in ("original_verbatim", "original_compat_patch") for c in verified))
+        every = len(verified) == len(claims)
+        ok = {"reproduced_original": positive and every and not patched, "reproduced_with_compat_patches": positive and every and patched,
+              "partial_reproduction": positive and not every, "failed_reproduction": counts["failed_verification"] > 0}.get(
+                  status, not verified and not counts["failed_verification"] if status in ("blocked", "stale_or_invalid") else not counts["failed_verification"])
+    if not ok:
+        raise Refused("the archived `verdict.json` has values this repository doesn't accept")
+    return {"policy": VERDICT_POLICY, "package_status": v["package_status"], "total": len(claims), "counts": {s: counts[s] for s in CLAIM_STATUSES}}
 
 
 def _version(release: dict[str, Any]) -> int | None:
@@ -289,8 +408,15 @@ def _version(release: dict[str, Any]) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def _policy_licence(f: dict[str, Any], code: list[str]) -> str | None:
-    """The licence policy reprocrowd-licensing/1 gives this entry (any listed code licence for code)."""
+_WRONG = object()  # no licence value equals it
+
+
+def _policy_licence(f: dict[str, Any], code: list[str], generated: dict[str, str] = GENERATED) -> object:
+    """The licence policy reprocrowd-licensing/1 gives this entry (any listed code licence for code), or _WRONG if the
+    entry's kind or rights contradict the policy (third-party rights only for the article's material and inputs)."""
+    kind = f.get("kind")
+    if not isinstance(kind, str) or generated.get(str(f.get("path")), kind) != kind or f.get("rights") != ("third-party" if kind in THIRD_PARTY_KINDS else "ours"):
+        return _WRONG
     if f.get("rights") != "ours":
         return None
     if f.get("kind") in ("script", "code"):
@@ -301,10 +427,10 @@ def _policy_licence(f: dict[str, Any], code: list[str]) -> str | None:
 def _release_body(pilot: dict[str, Any], s: dict[str, Any], code: str, author: str, issue: int, files: list[tuple[str, int, str]]) -> str:
     synthetic = "> [!CAUTION]\n> **SYNTHETIC test fixture — not a research result.**\n\n" if pilot.get("synthetic") else ""
     rows = "\n".join(f"| `{n}` | {size} | `{sha}` |" for n, size, sha in files)
-    return (f"{synthetic}> [!WARNING]\n> {DISCLAIMER}\n\n"
+    return (f"{synthetic}> [!WARNING]\n> {disclaimer(s.get('track'))}\n\n"
             f"**Run v{s['version']}** of reproduction `{pilot['reproduction_id']}` (run key `{pilot['run_key']}`) of "
-            f"https://doi.org/{pilot['paper']['doi']}, submitted by [{author}](https://github.com/{author}) in #{issue}.\n\n"
-            f"{summary_line(s)}. Policy `{s['policy']}`.\n\n| File | Bytes | SHA-256 |\n|---|---:|---|\n{rows}\n\n"
+            f"{doi_url(pilot['paper']['doi'])}, submitted by [{author}](https://github.com/{author}) in #{issue}.\n\n"
+            f"{_summary_text(s)}\n\n| File | Bytes | SHA-256 |\n|---|---:|---|\n{rows}\n\n"
             f"Licences (policy `reprocrowd-licensing/1`, each file listed in `licenses.json`): metadata and `pilot.json` CC0-1.0; "
             f"report, comparison, evidence and outputs CC-BY-4.0; new analysis code {code}. The article's material and the input "
             "data and code keep their original licences.\n\n"
@@ -320,19 +446,39 @@ def _label(api: Api, repo: str, number: int, pilot: dict[str, Any]) -> None:
     api.request("POST", f"/repos/{repo}/issues/{number}/labels", json={"labels": names})
 
 
-def _update_runs(api: Api, repo: str, number: int, rid: str) -> None:
+def copied_runs(releases: Iterable[dict[str, Any]], rid: str) -> list[dict[str, Any]]:
+    """A reproduction's runs copied into the pilots repository, newest first, read from its releases: issue bodies can be
+    edited by their authors, releases can't. Each run: its summary, version, tag, url, date and the issue it was copied
+    for (release_issue)."""
     runs = []
-    for r in api.paged(f"/repos/{repo}/releases"):
-        m = SUMMARY_RE.search(r.get("body") or "")
+    for r in releases:
+        body = r.get("body") or ""
+        m = SUMMARY_RE.search(body)
         if r.get("draft") or not (r.get("tag_name") or "").startswith(rid + "-") or not m or _version(r) is None:
             continue
         runs.append({**json.loads(m.group(1)), "version": _version(r), "tag": r["tag_name"], "url": r["html_url"],
-                     "date": (r.get("published_at") or "")[:10]})
-    runs.sort(key=lambda r: -r["version"])
+                     "date": (r.get("published_at") or "")[:10], "issue": release_issue(r)})
+    return sorted(runs, key=lambda r: -r["version"])
+
+
+def release_issue(release: dict[str, Any]) -> int | None:
+    """The issue a copied (published) release of the pilots repository was made for."""
+    m = ISSUE_OF_RE.search(release.get("body") or "")
+    return int(m.group(1)) if m and not release.get("draft") else None
+
+
+def owner_issue(releases: Iterable[dict[str, Any]], rid: str) -> int | None:
+    """The issue that owns a reproduction: the one its copied releases name. Any published release of the reproduction
+    that names an issue counts, with or without a summary (the Action refuses runs for any other issue)."""
+    return next((n for r in releases if (r.get("tag_name") or "").startswith(rid + "-") and (n := release_issue(r)) is not None), None)
+
+
+def _update_runs(api: Api, repo: str, number: int, rid: str) -> None:
+    runs = copied_runs(api.paged(f"/repos/{repo}/releases"), rid)
     lines = [RUNS_START]
     if runs:
         latest = runs[0]
-        lines += [f"### Latest run: v{latest['version']} ({latest['date']})", "", f"{summary_line(latest)}. Policy `{latest['policy']}`.", "",
+        lines += [f"### Latest run: v{latest['version']} ({latest['date']})", "", _summary_text(latest), "",
                   "### All runs", "", "| Run | Date | Exact | Within | Release |", "|---|---|---:|---:|---|"]
         lines += [f"| v{r['version']} | {r['date']} | {r['match']}/{r['numeric']} | {r['within']} | [{r['tag']}]({r['url']}) |" for r in runs[:100]]
     lines.append(RUNS_END)
