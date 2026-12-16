@@ -16,6 +16,8 @@ Public, **unreviewed** records of computational reproductions made with the [Rep
 - **Runs are numbered v1, v2, …** by the Action when it copies them. Later runs are added as new versions. Published releases are immutable on this repository, so earlier runs stay exactly as they were.
 - **The run key is computed from the archive's hash** (and which file groups were left out). Submitting the same archive again changes nothing: the app finds the existing issue, release and comment and creates no duplicates. If an upload fails partway, submitting again resumes it.
 
+**Machine-confirmed results.** A run that checks the authors' original code may also carry a preliminary result (`provisional.json`). It counts mappings a model made and blockers a model suggested that no person has yet confirmed. The run's notes show it, labelled machine-confirmed, next to the official verdict, and the issue is labelled `machine-confirmed` while that run is the latest. The Action refuses a run whose preliminary claims differ from the official ones anywhere else.
+
 Issues labelled `synthetic` are test fixtures of the publication workflow, not research results.
 
 ## Licences
