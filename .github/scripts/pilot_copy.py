@@ -23,6 +23,8 @@ Before anything is copied:
   target decided it, labelled machine (or a model-mapped figure awaits a person's attestation); a run whose
   preliminary result rests on such machine-confirmed claims carries it, labelled, in the notes, and its issue is labelled
   machine-confirmed while it is the latest run.
+The release notes describe how the run was made only from the ZIP: its recorded track (a missing one stays unknown) and, for
+other tracks than original code, what its execution evidence records about the code (``code_origin``), never who wrote it.
 A refused run gets one reply with the reason; nothing is copied. Only this Action's own replies mark a run as answered.
 
 Source: backend/src/reprocrowd/pilot_copy.py in forrtproject/reprocrowd-app, where it is tested. The pilots repository
@@ -58,20 +60,33 @@ MAX_JSON = 20 * 1024**2  # JSON files are read from the ZIP only up to this size
 #: What reading a submitted ZIP or parsing its JSON may raise: a damaged, encrypted, truncated or oddly compressed member, or
 #: a broken LZMA stream, or JSON nested too deeply (RecursionError and NotImplementedError are RuntimeErrors). Each is a refusal, never a failed Action.
 UNREADABLE = (KeyError, ValueError, EOFError, OSError, RuntimeError, zipfile.BadZipFile, zlib.error, lzma.LZMAError)
-DISCLAIMER = ("**Pilot record — unreviewed, machine-run.** Made with ReproCrowd by recreating the analysis from the article and "
-              "published data with analysis code written by an AI coding agent and run by the app. Every match is machine-confirmed: "
-              "no person confirmed that each computed result corresponds to its target. Agreement shows that this code reproduced the reported values under the "
-              "recorded comparison settings. It is not peer review, a certificate of the study's validity, or an endorsement. Author "
-              "code was excluded from agent context, which is not verified blinding.")
+#: What the archived execution evidence (evidence/execution.json, ``code_origin``) may say about the code a run ran; never who
+#: wrote each line. A ZIP without a known value (one made before it was recorded) is described as not recorded.
+CODE_ORIGINS = ("authors_code", "coding_agent_job", "not_recorded")
 ORIGINAL_CODE_DISCLAIMER = (
     "**Pilot record — unreviewed.** Made with ReproCrowd by running the authors' own code on their published data. "
     "The verdict records which reported results reproduced in one environment, disclosing any approved repairs, "
     "translations, result provenance, and blockers. It is not peer review, a certificate of the study's validity, or an endorsement.")
-VERDICT_POLICY = "reprocrowd-verdict/1"
-PROVISIONAL_POLICY = "reprocrowd-provisional/1"
+VERDICT_POLICY = "reprocrowd-verdict/2"
+PROVISIONAL_POLICY = "reprocrowd-provisional/2"
+#: Policies of ZIPs made by earlier app versions, refused with a request to regenerate: reprocrowd-verdict/1 gave a translation and an
+#: approved change one status.
+OLD_VERDICT_POLICY, OLD_PROVISIONAL_POLICY = "reprocrowd-verdict/1", "reprocrowd-provisional/1"
+OLD_POLICY_HINT = "update ReproCrowd, regenerate the report and submit the run again"
 MACHINE_LABEL = "machine-confirmed"
 CLAIM_STATUSES = ("verified", "verified_within_rounding", "different_specification", "unverifiable_blocked", "failed_verification")
-POSITIVE = ("reproduced_original", "reproduced_with_technical_adaptations", "reproduced_with_code_corrections", "partial_reproduction")
+POSITIVE = ("reproduced_original", "reproduced_with_technical_adaptations", "reproduced_with_translation", "reproduced_with_approved_changes",
+            "reproduced_with_translation_and_approved_changes", "partial_reproduction")
+#: How the release notes name a package status (verdict.PACKAGE_LABEL). An approved change records a change to the code, not an error by its authors.
+PACKAGE_LABEL = {
+    "reproduced_original": "reproduced with the authors' unmodified code", "reproduced_with_technical_adaptations": "reproduced with technical adaptations only",
+    "reproduced_with_translation": "reproduced with an approved translation of the authors' code",
+    "reproduced_with_approved_changes": "reproduced with approved changes that may affect results",
+    "reproduced_with_translation_and_approved_changes": "reproduced with an approved translation and approved changes that may affect results",
+    "partial_reproduction": "partially reproduced", "blocked": "blocked", "failed_reproduction": "did not reproduce", "inconclusive": "inconclusive",
+    "stale_or_invalid": "stale or invalid",
+    # runs copied under reprocrowd-verdict/1, which gave both one status
+    "reproduced_with_code_corrections": "reproduced with approved changes or an approved translation (this policy doesn't tell them apart)"}
 PACKAGE_STATUSES = (*POSITIVE, "blocked", "failed_reproduction", "inconclusive", "stale_or_invalid")
 #: verdict.decide_package's reason for a package that ran completely, confined and repeatably, with no verified claim.
 NO_TARGET_VERIFIED = "No target could be verified."
@@ -91,8 +106,10 @@ DECIDED = {"status", "reason", "match_basis", "bound_satisfied", "blocker_code",
 #: reached) means the mapping didn't decide it.
 AFTER_CONFIRMATION = ("missing", "bound_in_output", "unparsable", "insufficient_precision", "incomplete_table_extraction", "provenance_unknown",
                       "unverified_extraction")
-#: Provenance a verified claim may have, by what a package that holds only claims up to it may be called.
-VERBATIM, TECHNICAL, CORRECTED = ("unmodified_author_code",), ("technical_adaptation",), ("code_correction", "translated")
+#: Provenance a verified claim may have, by what a package that holds only claims up to it may be called; a translation that also rests
+#: on an approved change counts as both.
+VERBATIM, TECHNICAL = ("unmodified_author_code",), ("technical_adaptation",)
+TRANSLATED, CHANGED = ("translated", "translated_with_approved_change"), ("approved_change", "translated_with_approved_change")
 MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
 ACTION_LOGIN = "github-actions[bot]"  # the Action comments as this account; replies by anyone else are ignored
 THIRD_PARTY_KINDS = {"fulltext", "extraction", "figure", "input"}  # reprocrowd-licensing/1: not relicensed; every other kind is ours
@@ -146,8 +163,30 @@ def _reply_mark(tag: str, outcome: str) -> str:
     return f"<!-- reprocrowd-pilot-{outcome}:{tag} -->"
 
 
-def disclaimer(track: str | None) -> str:
-    return ORIGINAL_CODE_DISCLAIMER if track == "original_code" else DISCLAIMER
+def disclaimer(track: str | None, code_origin: str | None = None) -> str:
+    """The public description of how a run was made, from its recorded track and execution evidence only: a track that wasn't
+    recorded stays unknown, and a code-generation job is told apart from authorship and from the automatic comparison."""
+    if track == "original_code":
+        return ORIGINAL_CODE_DISCLAIMER
+    agent = code_origin == "coding_agent_job"
+    method = ("by recreating the analysis from the article and published data" if track == "recreation" else
+              "from a package that doesn't record whether its analysis recreates the study or runs the authors' code")
+    code = ("An AI coding agent's job worked on the analysis code before the app ran it; the record doesn't show who wrote each line."
+            if agent else "The record doesn't show who wrote the analysis code that the app ran (by hand, outside the app, or before such records were kept).")
+    blinding = " Author code was excluded from the agent's context, which is not verified blinding." if agent and track == "recreation" else ""
+    return (f"**Pilot record — unreviewed, machine-run.** Made with ReproCrowd {method}. {code} Every match is machine-confirmed: the "
+            "app compared the submitted values with their targets, and no person confirmed that each value belongs to the right target. "
+            "Agreement shows that this code reproduced the reported values under the recorded comparison settings. It is not peer review, "
+            f"a certificate of the study's validity, or an endorsement.{blinding}")
+
+
+def code_origin_of(evidence: Any) -> str | None:
+    """``code_origin`` of archived execution evidence, if it is one of CODE_ORIGINS; anything else (older evidence) counts as unknown.
+    ``authors_code`` holds only for original-code evidence: elsewhere it isn't what the app records, so it counts as unknown too."""
+    origin = evidence.get("code_origin") if isinstance(evidence, dict) else None
+    if origin == "authors_code" and evidence.get("track") != "original_code":
+        return None
+    return origin if origin in CODE_ORIGINS else None
 
 
 def summary_line(s: dict[str, Any]) -> str:
@@ -156,17 +195,21 @@ def summary_line(s: dict[str, Any]) -> str:
     if not v:
         return _comparison_line(s)
     counts = v["counts"]
-    line = (f"verdict **{v['package_status']}**: of {v['total']} targets {counts['verified'] + counts['verified_within_rounding']} verified "
+    line = (f"verdict **{_status_label(v['package_status'])}** (`{v['package_status']}`): of {v['total']} targets {counts['verified'] + counts['verified_within_rounding']} verified "
             f"({counts['verified_within_rounding']} within rounding), {counts['failed_verification']} failed, "
             f"{counts['different_specification']} of a different specification, {counts['unverifiable_blocked']} unverifiable or blocked "
             f"(`{v['policy']}`)")
     if p := s.get("provisional"):
         pc = p["counts"]
-        line += (f". **Preliminary, machine-confirmed — not reviewed by a person:** **{p['package_status']}**: "
+        line += (f". **Preliminary, machine-confirmed — not reviewed by a person:** **{_status_label(p['package_status'])}** (`{p['package_status']}`): "
                  f"{pc['verified'] + pc['verified_within_rounding']} verified, {pc['failed_verification']} failed, "
                  f"{pc['different_specification']} of a different specification, {pc['unverifiable_blocked']} unverifiable or blocked; "
                  f"{p['machine_confirmed']} of {p['total']} rest{'s' if p['machine_confirmed'] == 1 else ''} on a model's unconfirmed mappings or suggested blockers (`{p['policy']}`)")
     return f"{line}. Exploratory comparison, not part of the verdict: {_comparison_line(s) if s.get('policy') else 'none, there are no results'}"
+
+
+def _status_label(status: Any) -> str:
+    return PACKAGE_LABEL.get(status) or str(status).replace("_", " ")
 
 
 def _summary_text(s: dict[str, Any]) -> str:
@@ -374,7 +417,8 @@ def _from_zip(zipped: bytes) -> tuple[dict[str, Any], str]:
     from pilot.json), checked before they reach the release notes."""
     with _open_zip(zipped) as z:
         members = set(z.namelist())
-        original = "datapackage.json" in members and _track(_json_member(z, "datapackage.json")) == "original_code"
+        track = _track(_json_member(z, "datapackage.json")) if "datapackage.json" in members else None
+        original = track == "original_code"
         verdict = provisional = None
         if original:
             if "verdict.json" not in members:
@@ -386,6 +430,14 @@ def _from_zip(zipped: bytes) -> tuple[dict[str, Any], str]:
         if "licenses.json" not in members or ("comparison.json" not in members and not (verdict and verdict["package_status"] == "blocked")):
             raise Refused("the ZIP lacks a readable `comparison.json` or `licenses.json`")
         cmp = _json_member(z, "comparison.json") if "comparison.json" in members else {"summary": {}, "rows": []}
+        origin = None
+        if not original and "evidence/execution.json" in members:
+            try:
+                origin = code_origin_of(_json_member(z, "evidence/execution.json"))
+            except Refused:  # optional evidence: an unreadable one counts as not recorded, and the run is still copied
+                origin = None
+            if origin == "authors_code":  # the ZIP's track isn't original code, whatever its evidence claims
+                origin = None
         lic = _json_member(z, "licenses.json")
     if not isinstance(cmp, dict) or not isinstance(lic, dict):
         raise Refused("`comparison.json` and `licenses.json` must be JSON objects")
@@ -408,6 +460,8 @@ def _from_zip(zipped: bytes) -> tuple[dict[str, Any], str]:
                "threshold": st.get("threshold", 0), "rounding": rounding, "policy": cmp.get("policy")}
     if verdict is not None:
         summary |= {"track": "original_code", "verdict": verdict}
+    else:  # any other track counts as not recorded
+        summary |= {"track": "recreation" if track == "recreation" else None, "code_origin": origin or "not_recorded"}
     if provisional is not None:
         summary["provisional"] = provisional
     return summary, code[0] if len(code) == 1 else ("none in this package" if not code else "per file, see `licenses.json`")
@@ -474,12 +528,14 @@ def _implied(v: dict[str, Any], run: dict[str, Any]) -> str:
     if v["counts"]["failed_verification"]:
         return "failed_reproduction"
     if not (verified and run.get("confined") is True and run.get("claim_determinism_status") == "identical"
-            and all(c.get("provenance") in VERBATIM + TECHNICAL + CORRECTED for c in verified)):
+            and all(c.get("provenance") in VERBATIM + TECHNICAL + TRANSLATED + CHANGED for c in verified)):
         return "inconclusive"
     if len(verified) < len(claims):
         return "partial_reproduction"
-    if any(c.get("provenance") in CORRECTED for c in verified):
-        return "reproduced_with_code_corrections"
+    translated, changed = (any(c.get("provenance") in kind for c in verified) for kind in (TRANSLATED, CHANGED))
+    if translated or changed:
+        return ("reproduced_with_translation_and_approved_changes" if translated and changed else
+                "reproduced_with_translation" if translated else "reproduced_with_approved_changes")
     return "reproduced_with_technical_adaptations" if any(c.get("provenance") in TECHNICAL for c in verified) else "reproduced_original"
 
 
@@ -509,6 +565,8 @@ def _differ(c: dict[str, Any], official: dict[str, Any]) -> set[str]:
 
 def _verdict(v: Any) -> dict[str, Any]:
     """The status and counts of verdict.json, refused unless they follow from its claims. Nothing else of it reaches the notes."""
+    if isinstance(v, dict) and v.get("policy") == OLD_VERDICT_POLICY:
+        raise Refused(f"the archived `verdict.json` follows `{OLD_VERDICT_POLICY}`; {OLD_POLICY_HINT}")
     if not (isinstance(v, dict) and v.get("policy") == VERDICT_POLICY and _follows(v, v)):
         raise Refused("the archived `verdict.json` has values this repository doesn't accept")
     return {"policy": VERDICT_POLICY, "package_status": v["package_status"], "total": len(v["claims"]),
@@ -520,6 +578,8 @@ def provisional_summary(p: Any, v: dict[str, Any]) -> dict[str, Any] | None:
     this verdict.json (``v``, already checked): same basis, official status and targets, and each claim the official one
     except where the preliminary layer may decide it (_as_official). None when no claim rests on a model's unconfirmed work,
     as the preliminary result is then the official one. Nothing else of it reaches the notes."""
+    if isinstance(p, dict) and p.get("policy") == OLD_PROVISIONAL_POLICY:
+        raise Refused(f"the archived `provisional.json` follows `{OLD_PROVISIONAL_POLICY}`; {OLD_POLICY_HINT}")
     claims = p.get("claims") if isinstance(p, dict) else None
     ok = (isinstance(claims, list) and p.get("policy") == PROVISIONAL_POLICY and _follows(p, v)
           and p.get("official_status") == v.get("package_status") and p.get("basis") == v.get("basis")
@@ -594,7 +654,7 @@ def _policy_licence(f: dict[str, Any], code: list[str], generated: dict[str, str
 def _release_body(pilot: dict[str, Any], s: dict[str, Any], code: str, author: str, issue: int, files: list[tuple[str, int, str]]) -> str:
     synthetic = "> [!CAUTION]\n> **SYNTHETIC test fixture — not a research result.**\n\n" if pilot.get("synthetic") else ""
     rows = "\n".join(f"| `{n}` | {size} | `{sha}` |" for n, size, sha in files)
-    return (f"{synthetic}> [!WARNING]\n> {disclaimer(s.get('track'))}\n\n"
+    return (f"{synthetic}> [!WARNING]\n> {disclaimer(s.get('track'), s.get('code_origin'))}\n\n"
             f"**Run v{s['version']}** of reproduction `{pilot['reproduction_id']}` (run key `{pilot['run_key']}`) of "
             f"{doi_url(pilot['paper']['doi'])}, submitted by [{author}](https://github.com/{author}) in #{issue}.\n\n"
             f"{_summary_text(s)}\n\n| File | Bytes | SHA-256 |\n|---|---:|---|\n{rows}\n\n"
